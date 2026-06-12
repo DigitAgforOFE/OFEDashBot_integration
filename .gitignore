@@ -1,0 +1,16 @@
+# Secrets — never commit
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS / IDE
+.DS_Store
+.idea/
+
+# Received farmer data (PII) and generated reports
+received/
+reporting/
+weekly_report_*.html
