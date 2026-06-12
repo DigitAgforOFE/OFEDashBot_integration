@@ -1031,19 +1031,31 @@ def _twiml(message: str) -> PlainTextResponse:
 @app.post("/send-message")
 async def send_message_endpoint(request: Request):
     """
-    POST /send-message  { phone: str, message: str }
-    Called by the FDL Dashboard WhatsApp admin page to send a custom or
-    onboarding message to a farmer. Twilio credentials stay in OFEDashBot.
+    POST /send-message  { phone: str, message: str, channel?: str }
+    Called by the FDL Dashboard messaging page to send a custom or onboarding
+    message to a farmer. Twilio credentials stay in OFEDashBot.
+
+    channel selects the delivery path:
+      - "sms"      -> native SMS/MMS via the toll-free number
+      - "whatsapp" -> WhatsApp (default when channel is missing/unknown)
     """
     body = await request.json()
     phone   = body.get("phone", "").strip()
     message = body.get("message", "").strip()
+    channel = (body.get("channel") or "whatsapp").strip().lower()
     if not phone or not message:
         return PlainTextResponse("phone and message required", status_code=400)
-    ok = await send_whatsapp(phone, message)
+
+    if channel == "sms":
+        ok = await send_sms(phone, message)
+    else:
+        ok = await send_whatsapp(phone, message)
+
     if ok:
-        return {"ok": True}
-    return PlainTextResponse("Failed to send message via Twilio", status_code=502)
+        return {"ok": True, "channel": channel}
+    return PlainTextResponse(
+        f"Failed to send message via Twilio ({channel})", status_code=502
+    )
 
 
 # ---------------------------------------------------------------------------
