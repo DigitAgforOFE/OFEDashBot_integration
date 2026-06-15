@@ -43,7 +43,6 @@ import fdl_client
 # no longer called — storage now goes through fdl_client.
 from shared import (
     generate_ticket, send_whatsapp, notify_admin,
-    find_farmer, get_experiment_name, get_experiment_id,
     set_onboarding_status, get_onboarding_status,
 )
 
@@ -273,17 +272,10 @@ async def handle_message(
     phone   = From.replace("whatsapp:", "").replace("+", "").strip()[:15]
     caption = Body.strip()[:2000]
 
-    # --- Allowlist check: resolve phone to FDL token ---
-    farmer = find_farmer(phone)
-    if not farmer:
-        print(f"[SILENT] Unknown phone ignored: {phone}")
-        return SILENT_RESPONSE
-
-    # Resolve FDL token for this farmer (used for all API calls below)
+    # --- Resolve phone to FDL contact (single source of truth) ---
     fdl_contact = await fdl_client.fdl_resolve_token(phone)
     if not fdl_contact:
-        # Farmer is in farmers.json but not yet in FDL — log and silence
-        print(f"[WARN] Farmer {phone} not found in FDL contacts — run migration script")
+        print(f"[SILENT] Unknown phone ignored: {phone}")
         return SILENT_RESPONSE
     fdl_token = fdl_contact["token"]
 
@@ -294,8 +286,7 @@ async def handle_message(
                              f"First message received: {caption[:60] or '[media]'}")
         print(f"[INFO] Onboarding confirmed for {phone}")
 
-    experiment_name = get_experiment_name(farmer, slot)
-    experiment_id   = get_experiment_id(farmer)
+    experiment_name = fdl_contact.get("experiment_name") or "Unknown"
     ticket          = generate_ticket()
 
     print(f"Message from {phone} | slot={slot} | exp={experiment_name} | ticket={ticket}")
@@ -399,7 +390,7 @@ async def handle_message(
             timestamp=received_timestamp,
         )
         if not ok:
-            return _twiml("⚠️ Your message could not be recorded — please try again.")
+            return _twiml("⚠️ Your message could not be recorded — please contact the program administrator.")
         return _twiml(
             f"✅ Got it! Your message has been recorded.\n"
             f"Experiment: {experiment_name}\n"
@@ -439,10 +430,10 @@ async def handle_message(
 
         except httpx.HTTPStatusError as e:
             print(f"[ERROR] Failed to download media: {e}")
-            return _twiml("⚠️ Your data was not recorded — could not download your file. Please try again.")
+            return _twiml("⚠️ Your data was not recorded — could not download your file — please contact the program administrator.")
         except Exception as e:
             print(f"[ERROR] Media download failed: {e}")
-            return _twiml("⚠️ Your data was not recorded — system error. Please try again.")
+            return _twiml("⚠️ Your data was not recorded — please contact the program administrator.")
 
         # --- Contact card: post immediately (no geotag needed) ---
         if fdl_type == "contact":
@@ -456,7 +447,7 @@ async def handle_message(
                 org=contact["org"],
             )
             if not ok:
-                return _twiml("⚠️ Contact could not be saved. Please try again.")
+                return _twiml("⚠️ Contact could not be saved — please contact the program administrator.")
             set_contact_note_window(phone, ticket)
             return _twiml(
                 f"👤 Contact saved.\n"
@@ -473,7 +464,7 @@ async def handle_message(
                 note=caption, timestamp=received_timestamp
             )
             if not ok:
-                return _twiml("⚠️ Document could not be saved. Please try again.")
+                return _twiml("⚠️ Document could not be saved — please contact the program administrator.")
             return _twiml(
                 f"✅ Your document has been saved.\n"
                 f"Experiment: {experiment_name}\n"
@@ -508,7 +499,7 @@ async def handle_message(
 
         if not ok:
             return _twiml(
-                f"⚠️ Your {fdl_type} could not be saved. Please try again.\nTicket: {ticket}"
+                f"⚠️ Your {fdl_type} could not be saved — please contact the program administrator.\nTicket: {ticket}"
             )
 
         if lat_val is not None and lon_val is not None:
@@ -769,19 +760,14 @@ async def handle_sms_message(
     phone   = From.replace("+", "").replace(" ", "").strip()[:15]
     caption = Body.strip()[:2000]
 
-    # Allowlist check
-    farmer = find_farmer(phone)
-    if not farmer:
-        print(f"[MMS SILENT] Unknown phone: {phone}")
-        return SILENT_RESPONSE
-
+    # Resolve phone to FDL contact (single source of truth)
     fdl_contact = await fdl_client.fdl_resolve_token(phone)
     if not fdl_contact:
-        print(f"[MMS WARN] Farmer {phone} not in FDL contacts")
+        print(f"[MMS SILENT] Unknown phone: {phone}")
         return SILENT_RESPONSE
     fdl_token = fdl_contact["token"]
 
-    experiment_name = fdl_contact.get("experiment_name") or get_experiment_name(farmer, "1")
+    experiment_name = fdl_contact.get("experiment_name") or "Unknown"
     ticket = generate_ticket()
 
     print(f"[MMS] Message from {phone} | exp={experiment_name} | ticket={ticket}")
@@ -864,7 +850,7 @@ async def handle_sms_message(
     if s3_url and NumMedia == 0:
         file_bytes = await download_from_url(s3_url)
         if not file_bytes:
-            return await reply("⚠️ Could not download your file. Please try again.")
+            return await reply("⚠️ Could not download your file — please contact the program administrator.")
         # Guess type from URL extension
         ext = s3_url.split("?")[0].split(".")[-1].lower()
         content_type_map = {
@@ -907,7 +893,7 @@ async def handle_sms_message(
         ok = await fdl_client.post_note(fdl_token,
             content=caption, timestamp=received_timestamp, ticket_ref=ticket)
         if not ok:
-            return await reply("⚠️ Your message could not be recorded. Please try again.")
+            return await reply("⚠️ Your message could not be recorded — please contact the program administrator.")
         return await reply(
             f"✅ Got it! Your message has been recorded.\n"
             f"Experiment: {experiment_name}\nTicket: {ticket}"
@@ -935,7 +921,7 @@ async def handle_sms_message(
                 file_bytes = response.content
         except Exception as e:
             print(f"[MMS] Media download failed: {e}")
-            return await reply("⚠️ Could not download your file. Please try again.")
+            return await reply("⚠️ Could not download your file — please contact the program administrator.")
 
         if fdl_type == "document":
             await fdl_client.post_document(fdl_token, file_bytes, fname,
@@ -985,7 +971,7 @@ async def handle_sms_message(
 
         if not ok:
             return await reply(
-                f"⚠️ Your {fdl_type} could not be saved. Please try again.\nTicket: {ticket}"
+                f"⚠️ Your {fdl_type} could not be saved — please contact the program administrator.\nTicket: {ticket}"
             )
 
         # Already geotagged at upload time — nothing further needed.
