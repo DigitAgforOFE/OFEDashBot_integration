@@ -145,6 +145,12 @@ pending_contact_note:     dict = {}
 # Each dict: {content_type, file_bytes, filename, caption, ticket, timestamp}
 pending_media_hold:       dict = {}
 
+# Lab member sessions: phone -> {lab_member_id, token, name, farmer_name, since}
+# Session is open until DONE keyword or 5-minute inactivity.
+# "awaiting_farmer_name" state: first upload received, waiting for farmer name reply.
+lab_member_sessions:      dict = {}
+lab_member_pending_upload: dict = {}  # phone -> buffered first upload while awaiting farmer name
+
 
 # ---------------------------------------------------------------------------
 # Session helpers (unchanged from v11)
@@ -220,6 +226,54 @@ def clear_contact_note_window(phone: str):
 
 
 # ---------------------------------------------------------------------------
+# Lab member session helpers
+# ---------------------------------------------------------------------------
+
+LAB_SESSION_INACTIVITY_MINUTES = 5
+
+
+def get_lab_session(phone: str) -> dict | None:
+    session = lab_member_sessions.get(phone)
+    if not session:
+        return None
+    if not is_within_window(session["last_activity"], LAB_SESSION_INACTIVITY_MINUTES):
+        lab_member_sessions.pop(phone, None)
+        lab_member_pending_upload.pop(phone, None)
+        return None
+    return session
+
+
+def open_lab_session(phone: str, lab_member: dict, is_sms: bool = False) -> None:
+    lab_member_sessions[phone] = {
+        "lab_member_id": lab_member["id"],
+        "token": lab_member["token"],
+        "name": lab_member["name"],
+        "farmer_name": None,
+        "awaiting_farmer_name": True,
+        "awaiting_location": False,
+        "is_sms": is_sms,
+        "last_activity": datetime.datetime.now(),
+    }
+
+
+def set_lab_session_farmer(phone: str, farmer_name: str) -> None:
+    if phone in lab_member_sessions:
+        lab_member_sessions[phone]["farmer_name"] = farmer_name
+        lab_member_sessions[phone]["awaiting_farmer_name"] = False
+        lab_member_sessions[phone]["last_activity"] = datetime.datetime.now()
+
+
+def touch_lab_session(phone: str) -> None:
+    if phone in lab_member_sessions:
+        lab_member_sessions[phone]["last_activity"] = datetime.datetime.now()
+
+
+def close_lab_session(phone: str) -> None:
+    lab_member_sessions.pop(phone, None)
+    lab_member_pending_upload.pop(phone, None)
+
+
+# ---------------------------------------------------------------------------
 # vCard parser (unchanged)
 # ---------------------------------------------------------------------------
 
@@ -249,6 +303,309 @@ SILENT_RESPONSE = PlainTextResponse(
 
 
 # ---------------------------------------------------------------------------
+# Lab member message handler
+# ---------------------------------------------------------------------------
+
+async def handle_lab_member_message(
+    phone: str,
+    caption: str,
+    NumMedia: int,
+    MediaUrl0: Optional[str],
+    MediaContentType0: Optional[str],
+    Latitude: Optional[str],
+    Longitude: Optional[str],
+    received_timestamp: str,
+    lab_member: dict,
+    reply_fn,  # async callable(str) -> response
+) -> any:
+    """Handle an inbound message from a registered lab member."""
+
+    session = get_lab_session(phone)
+    ticket = generate_ticket()
+
+    # DONE keyword — close session
+    if caption.upper() in ("DONE", "STOP", "CLOSE") and not NumMedia:
+        if session:
+            farmer = session.get("farmer_name") or "unknown farmer"
+            close_lab_session(phone)
+            return await reply_fn(f"✅ Session closed. All uploads for {farmer} have been saved.")
+        return await reply_fn("No active session to close.")
+
+    # No session open — first upload starts one
+    if not session:
+        open_lab_session(phone, lab_member, is_sms=lab_member.get("is_sms", False))
+        session = get_lab_session(phone)
+
+        # Buffer the upload to post after farmer name is confirmed
+        lab_member_pending_upload[phone] = {
+            "caption": caption,
+            "NumMedia": NumMedia,
+            "MediaUrl0": MediaUrl0,
+            "MediaContentType0": MediaContentType0,
+            "Latitude": Latitude,
+            "Longitude": Longitude,
+            "received_timestamp": received_timestamp,
+            "ticket": ticket,
+        }
+        return await reply_fn(
+            "🌾 New session started.\n"
+            "Which farmer is this for? Reply with the farmer's name."
+        )
+
+    # Awaiting farmer name
+    if session.get("awaiting_farmer_name"):
+        if not caption or NumMedia > 0:
+            return await reply_fn("Please reply with the farmer's name to continue.")
+
+        set_lab_session_farmer(phone, caption.strip())
+        session = get_lab_session(phone)
+        farmer_name = session["farmer_name"]
+
+        # Both SMS and WhatsApp require location verification
+        lab_member_sessions[phone]["awaiting_location"] = True
+        return await reply_fn(
+            f"✅ Farmer: {farmer_name}.\n"
+            f"📍 Please drop a location pin for this experiment."
+        )
+
+        buffered = lab_member_pending_upload.pop(phone, None)
+        if buffered:
+            await _post_lab_upload(
+                phone=phone,
+                session=session,
+                caption=buffered["caption"],
+                NumMedia=buffered["NumMedia"],
+                MediaUrl0=buffered["MediaUrl0"],
+                MediaContentType0=buffered["MediaContentType0"],
+                Latitude=buffered["Latitude"],
+                Longitude=buffered["Longitude"],
+                received_timestamp=buffered["received_timestamp"],
+                ticket=buffered["ticket"],
+            )
+            return await reply_fn(
+                f"✅ Session opened for {farmer_name}.\n"
+                f"Ticket: {buffered['ticket']}\n"
+                f"On-site? Drop a 📍 pin. Type DONE when finished."
+            )
+
+        return await reply_fn(
+            f"✅ Session opened for {farmer_name}.\n"
+            f"On-site? Drop a 📍 pin. Type DONE when finished."
+        )
+
+    # Awaiting location pin
+    if session.get("awaiting_location"):
+        lat, lon = extract_coords_from_text(caption) if caption else (None, None)
+        if Latitude and Longitude:
+            try:
+                lat, lon = float(Latitude), float(Longitude)
+            except ValueError:
+                pass
+        if lat is None:
+            return await reply_fn(
+                "📍 Please send your location pin to continue."
+            )
+        # Set session coordinates FIRST so buffered upload inherits them
+        lab_member_sessions[phone]["awaiting_location"] = False
+        lab_member_sessions[phone]["session_lat"] = lat
+        lab_member_sessions[phone]["session_lon"] = lon
+        farmer_name = session["farmer_name"]
+        session = get_lab_session(phone)
+        loc_ticket = generate_ticket()
+        await fdl_client.post_lab_member_note(
+            session["token"],
+            content="[Session location pin]",
+            farmer_name=farmer_name,
+            latitude=lat, longitude=lon,
+            timestamp=received_timestamp,
+            ticket_ref=loc_ticket,
+        )
+        buffered = lab_member_pending_upload.pop(phone, None)
+        if buffered:
+            await _post_lab_upload(
+                phone=phone, session=session,
+                caption=buffered["caption"], NumMedia=buffered["NumMedia"],
+                MediaUrl0=buffered["MediaUrl0"], MediaContentType0=buffered["MediaContentType0"],
+                Latitude=None, Longitude=None,
+                received_timestamp=buffered["received_timestamp"], ticket=buffered["ticket"],
+            )
+            return await reply_fn(
+                f"✅ Session opened for {farmer_name}. Location recorded.\n"
+                f"Ticket: {buffered['ticket']}\nType DONE when finished."
+            )
+        return await reply_fn(
+            f"✅ Session opened for {farmer_name}. Location recorded. Type DONE when finished."
+        )
+
+    # Session active — process upload normally
+    touch_lab_session(phone)
+    farmer_name = session["farmer_name"]
+    ok = await _post_lab_upload(
+        phone=phone,
+        session=session,
+        caption=caption,
+        NumMedia=NumMedia,
+        MediaUrl0=MediaUrl0,
+        MediaContentType0=MediaContentType0,
+        Latitude=Latitude,
+        Longitude=Longitude,
+        received_timestamp=received_timestamp,
+        ticket=ticket,
+    )
+    if not ok:
+        return await reply_fn(f"⚠️ Could not save your upload — please contact the program administrator.\nTicket: {ticket}")
+    return await reply_fn(
+        f"✅ Saved for {farmer_name}.\nTicket: {ticket}"
+    )
+
+
+async def _post_lab_upload(
+    phone: str,
+    session: dict,
+    caption: str,
+    NumMedia: int,
+    MediaUrl0: Optional[str],
+    MediaContentType0: Optional[str],
+    Latitude: Optional[str],
+    Longitude: Optional[str],
+    received_timestamp: str,
+    ticket: str,
+) -> bool:
+    """Post a single upload to the FDL lab member endpoints. Returns True on success."""
+    token = session["token"]
+    farmer_name = session.get("farmer_name") or ""
+
+    # Location pin
+    if Latitude and Longitude:
+        try:
+            lat, lon = float(Latitude), float(Longitude)
+        except ValueError:
+            return False
+        geo_window = get_georeference_window(phone)
+        if geo_window:
+            linked_tickets = geo_window.get("tickets", []) or [ticket]
+            clear_georeference_window(phone)
+            await fdl_client.post_lab_member_note(
+                token,
+                content=f"[Location pin linked to {len(linked_tickets)} file(s)]",
+                farmer_name=farmer_name,
+                latitude=lat, longitude=lon,
+                timestamp=received_timestamp,
+                ticket_ref=linked_tickets[0],
+            )
+        else:
+            await fdl_client.post_lab_member_note(
+                token,
+                content="[Location pin]",
+                farmer_name=farmer_name,
+                latitude=lat, longitude=lon,
+                timestamp=received_timestamp,
+                ticket_ref=ticket,
+            )
+        return True
+
+    # Plain text note
+    if caption and not NumMedia:
+        # Check if the text contains a map URL with coordinates
+        map_lat, map_lon = extract_coords_from_text(caption)
+        if map_lat is not None:
+            # It's a location URL — treat as a location pin
+            geo_window = get_georeference_window(phone)
+            if geo_window:
+                linked_tickets = geo_window.get("tickets", []) or [ticket]
+                clear_georeference_window(phone)
+                await fdl_client.post_lab_member_note(
+                    token,
+                    content=f"[Location pin linked to {len(linked_tickets)} file(s)]",
+                    farmer_name=farmer_name,
+                    latitude=map_lat, longitude=map_lon,
+                    timestamp=received_timestamp,
+                    ticket_ref=linked_tickets[0],
+                )
+            else:
+                await fdl_client.post_lab_member_note(
+                    token,
+                    content="[Location pin]",
+                    farmer_name=farmer_name,
+                    latitude=map_lat, longitude=map_lon,
+                    timestamp=received_timestamp,
+                    ticket_ref=ticket,
+                )
+            return True
+        # Regular note — attach session location if available
+        session_loc = lab_member_sessions.get(phone, {})
+        note_lat = session_loc.get("session_lat")
+        note_lon = session_loc.get("session_lon")
+        return await fdl_client.post_lab_member_note(
+            token,
+            content=caption,
+            farmer_name=farmer_name,
+            latitude=note_lat,
+            longitude=note_lon,
+            timestamp=received_timestamp,
+            ticket_ref=ticket,
+        )
+
+    # Media
+    if NumMedia > 0 and MediaUrl0:
+        content_type = (MediaContentType0 or "application/octet-stream").split(";")[0].strip().lower()
+        if content_type not in EXTENSION_MAP:
+            return False
+        ext, fdl_type = EXTENSION_MAP[content_type]
+        fname = f"{ticket}_{received_timestamp}_{phone}{ext}"
+
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.get(
+                    MediaUrl0,
+                    auth=(settings.twilio_account_sid, settings.twilio_auth_token),
+                    follow_redirects=True,
+                )
+                response.raise_for_status()
+                file_bytes = response.content
+        except Exception as e:
+            print(f"[LAB] Media download failed: {e}")
+            return False
+
+        geo_window = get_georeference_window(phone)
+        lat_val = geo_window.get("lat") if (geo_window and geo_window.get("located")) else None
+        lon_val = geo_window.get("lon") if (geo_window and geo_window.get("located")) else None
+        # Fall back to session location if no recent geotag window
+        if lat_val is None:
+            current_session = lab_member_sessions.get(phone, {})
+            lat_val = current_session.get("session_lat")
+            lon_val = current_session.get("session_lon")
+
+        if fdl_type == "photo":
+            ok = await fdl_client.post_lab_member_photo(
+                token, file_bytes, fname, farmer_name=farmer_name,
+                latitude=lat_val, longitude=lon_val, note=caption,
+                timestamp=received_timestamp, ticket_ref=ticket)
+        elif fdl_type == "video":
+            ok = await fdl_client.post_lab_member_video(
+                token, file_bytes, fname, farmer_name=farmer_name,
+                latitude=lat_val, longitude=lon_val, note=caption,
+                timestamp=received_timestamp, ticket_ref=ticket)
+        elif fdl_type == "recording":
+            ok = await fdl_client.post_lab_member_recording(
+                token, file_bytes, fname, farmer_name=farmer_name,
+                latitude=lat_val, longitude=lon_val,
+                start_time=received_timestamp, ticket_ref=ticket)
+        elif fdl_type == "document":
+            ok = await fdl_client.post_lab_member_document(
+                token, file_bytes, fname, farmer_name=farmer_name,
+                note=caption, timestamp=received_timestamp, ticket_ref=ticket)
+        else:
+            ok = False
+
+        if ok and fdl_type in MEDIA_TYPES:
+            add_to_georeference_window(phone, fname, ticket, "lab")
+        return ok
+
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Core message handler
 # ---------------------------------------------------------------------------
 
@@ -275,6 +632,20 @@ async def handle_message(
     # --- Resolve phone to FDL contact (single source of truth) ---
     fdl_contact = await fdl_client.fdl_resolve_token(phone)
     if not fdl_contact:
+        # Check if this is a lab member
+        lab_member = await fdl_client.fdl_resolve_lab_member(phone)
+        if lab_member:
+            print(f"[LAB] Message from lab member {phone} ({lab_member['name']})")
+            async def wa_reply(msg: str) -> PlainTextResponse:
+                return _twiml(msg)
+            return await handle_lab_member_message(
+                phone=phone, caption=caption, NumMedia=NumMedia,
+                MediaUrl0=MediaUrl0, MediaContentType0=MediaContentType0,
+                Latitude=Latitude, Longitude=Longitude,
+                received_timestamp=received_timestamp,
+                lab_member=lab_member,
+                reply_fn=wa_reply,
+            )
         print(f"[SILENT] Unknown phone ignored: {phone}")
         return SILENT_RESPONSE
     fdl_token = fdl_contact["token"]
@@ -320,14 +691,23 @@ async def handle_message(
         geo_window = get_georeference_window(phone)
 
         if geo_window:
-            # Media in this window was ALREADY saved to the database when it
-            # arrived. We only record the location and associate it with the
-            # same ticket(s); we do not re-post the files.
             linked_tickets = geo_window.get("tickets", []) or [ticket]
             file_count = len(geo_window.get("files", [])) or len(linked_tickets)
             primary_ticket = linked_tickets[0] if linked_tickets else ticket
 
-            clear_georeference_window(phone)
+            # Keep window open with coordinates so subsequent uploads inherit them
+            prior = pending_georeference.get(phone, {})
+            pending_georeference[phone] = {
+                "files": geo_window.get("files", []),
+                "tickets": linked_tickets,
+                "slot": geo_window.get("slot", "1"),
+                "since": prior.get("since", datetime.datetime.now()),
+                "located": True, "lat": lat, "lon": lon,
+            }
+            pending_media_hold.pop(phone, None)
+
+            # Retroactively update coordinates on all media in this window
+            await fdl_client.post_geotag(fdl_token, linked_tickets, lat, lon)
 
             await fdl_client.post_location(
                 fdl_token,
@@ -508,14 +888,12 @@ async def handle_message(
                 f"Experiment: {experiment_name}\nTicket: {ticket}"
             )
 
-        # Saved without coordinates. Register the ticket so an optional follow-up
-        # pin can be linked, but the file is already safely stored.
+        # Saved without coordinates — ask for location pin.
         add_to_georeference_window(phone, fname, ticket, slot)
         return _twiml(
             f"✅ Your {fdl_type} has been saved.\n"
             f"Experiment: {experiment_name}\nTicket: {ticket}\n\n"
-            f"📍 Optional: share a location pin within 5 minutes to geotag it. "
-            f"If you don't, your {fdl_type} stays saved without a location."
+            f"📍 Drop a location pin. Type DONE when finished."
         )
 
     else:
@@ -763,6 +1141,22 @@ async def handle_sms_message(
     # Resolve phone to FDL contact (single source of truth)
     fdl_contact = await fdl_client.fdl_resolve_token(phone)
     if not fdl_contact:
+        # Check if this is a lab member
+        lab_member = await fdl_client.fdl_resolve_lab_member(phone)
+        if lab_member:
+            print(f"[LAB-SMS] Message from lab member {phone} ({lab_member['name']})")
+            lab_member["is_sms"] = True
+            async def sms_reply(msg: str) -> PlainTextResponse:
+                await send_sms(phone, msg)
+                return SILENT_RESPONSE
+            return await handle_lab_member_message(
+                phone=phone, caption=caption, NumMedia=NumMedia,
+                MediaUrl0=MediaUrl0, MediaContentType0=MediaContentType0,
+                Latitude=None, Longitude=None,
+                received_timestamp=received_timestamp,
+                lab_member=lab_member,
+                reply_fn=sms_reply,
+            )
         print(f"[MMS SILENT] Unknown phone: {phone}")
         return SILENT_RESPONSE
     fdl_token = fdl_contact["token"]
@@ -805,6 +1199,9 @@ async def handle_sms_message(
                 "located": True, "lat": lat, "lon": lon,
             }
             pending_media_hold.pop(phone, None)
+
+            # Retroactively update coordinates on all media in this window
+            await fdl_client.post_geotag(fdl_token, linked_tickets, lat, lon)
 
             await fdl_client.post_location(fdl_token,
                 name=f"Location for {file_count} file(s)",
@@ -986,15 +1383,12 @@ async def handle_sms_message(
                 f"Experiment: {experiment_name}\nTicket: {ticket}"
             )
 
-        # Saved without coordinates. Register the ticket in the location window
-        # so an OPTIONAL follow-up pin can be attached, but the file is already
-        # safely in the database regardless of whether a location ever arrives.
+        # Saved without coordinates — ask for location pin.
         add_to_georeference_window(phone, fname, ticket, "1")
         return await reply(
             f"✅ Your {fdl_type} has been saved.\n"
             f"Experiment: {experiment_name}\nTicket: {ticket}\n\n"
-            f"📍 Optional: to geotag it, drop a pin in Maps and Share it here "
-            f"within 5 minutes. Otherwise your {fdl_type} stays saved without a location."
+            f"📍 Drop a location pin. Type DONE when finished."
         )
 
     return await reply(

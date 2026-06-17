@@ -133,6 +133,33 @@ async def fdl_resolve_token(phone: str) -> Optional[dict]:
     return None
 
 
+async def fdl_resolve_lab_member(phone: str) -> Optional[dict]:
+    """
+    Resolve a phone number to a lab member record.
+
+    Returns a dict with {"id": int, "name": str} on success, or None if the
+    phone is not registered as a lab member.
+    """
+    clean = phone.replace("whatsapp:", "").replace("+", "").replace(" ", "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.get(
+                _api_url(f"/api/lab-members/by-phone/{clean}"),
+                headers=_service_headers(),
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data and data.get("id"):
+                    return {
+                        "id": data["id"],
+                        "name": data.get("Name") or data.get("name") or "",
+                        "token": data.get("token") or "",
+                    }
+    except (httpx.HTTPError, json.JSONDecodeError) as e:
+        print(f"[FDL] lab member resolution failed: {e}")
+    return None
+
+
 def _service_headers() -> dict:
     """
     Headers for OFEDashBot's own reads of the FDL API (e.g. the contacts list).
@@ -211,6 +238,7 @@ async def post_photo(
         "geoJSON": json.dumps(geo),
         "note": note,
         "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
     }
     return await _post_multipart("/api/upload/photo", token, file_bytes, filename, data, label="photo")
 
@@ -259,6 +287,7 @@ async def post_video(
         "geoJSON": json.dumps(geo),
         "note": note,
         "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
     }
     return await _post_multipart("/api/upload/video", token, file_bytes, filename, data, label="video")
 
@@ -348,6 +377,135 @@ async def _post_multipart(
     except httpx.HTTPError as e:
         print(f"[FDL] {label} upload failed: {e}")
         return False
+
+
+async def post_geotag(token: str, ticket_refs: list, latitude: float, longitude: float) -> bool:
+    """Retroactively attach coordinates to media records by ticket_ref."""
+    payload = {"ticket_refs": ticket_refs, "latitude": latitude, "longitude": longitude}
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            resp = await client.patch(
+                _api_url("/api/upload/geotag"),
+                headers={**_auth_headers(token), "Content-Type": "application/json"},
+                json=payload,
+            )
+        if resp.status_code in (200, 201):
+            return True
+        print(f"[FDL] geotag returned {resp.status_code}: {resp.text[:200]}")
+        return False
+    except httpx.HTTPError as e:
+        print(f"[FDL] geotag failed: {e}")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Lab member upload endpoints
+# ---------------------------------------------------------------------------
+
+async def post_lab_member_note(
+    token: str,
+    content: str,
+    farmer_name: str = "",
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    timestamp: str = "",
+    ticket_ref: str = "",
+) -> bool:
+    payload = {
+        "content": content,
+        "farmer_name": farmer_name,
+        "latitude": latitude,
+        "longitude": longitude,
+        "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
+    }
+    return await _post_json("/api/lab-member-upload/note", token, payload, label="lab-note")
+
+
+async def post_lab_member_photo(
+    token: str,
+    file_bytes: bytes,
+    filename: str,
+    farmer_name: str = "",
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    note: str = "",
+    timestamp: str = "",
+    ticket_ref: str = "",
+) -> bool:
+    geo = {}
+    if latitude is not None and longitude is not None:
+        geo = {"latitude": latitude, "longitude": longitude}
+    data = {
+        "farmer_name": farmer_name,
+        "geoJSON": json.dumps(geo),
+        "note": note,
+        "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
+    }
+    return await _post_multipart("/api/lab-member-upload/photo", token, file_bytes, filename, data, label="lab-photo")
+
+
+async def post_lab_member_recording(
+    token: str,
+    file_bytes: bytes,
+    filename: str,
+    farmer_name: str = "",
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    start_time: str = "",
+    ticket_ref: str = "",
+) -> bool:
+    data = {
+        "farmer_name": farmer_name,
+        "latitude": latitude,
+        "longitude": longitude,
+        "startTime": _iso_ts(start_time),
+        "ticket_ref": ticket_ref,
+    }
+    return await _post_multipart("/api/lab-member-upload/recording", token, file_bytes, filename, data, label="lab-recording")
+
+
+async def post_lab_member_video(
+    token: str,
+    file_bytes: bytes,
+    filename: str,
+    farmer_name: str = "",
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    note: str = "",
+    timestamp: str = "",
+    ticket_ref: str = "",
+) -> bool:
+    geo = {}
+    if latitude is not None and longitude is not None:
+        geo = {"latitude": latitude, "longitude": longitude}
+    data = {
+        "farmer_name": farmer_name,
+        "geoJSON": json.dumps(geo),
+        "note": note,
+        "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
+    }
+    return await _post_multipart("/api/lab-member-upload/video", token, file_bytes, filename, data, label="lab-video")
+
+
+async def post_lab_member_document(
+    token: str,
+    file_bytes: bytes,
+    filename: str,
+    farmer_name: str = "",
+    note: str = "",
+    timestamp: str = "",
+    ticket_ref: str = "",
+) -> bool:
+    data = {
+        "farmer_name": farmer_name,
+        "note": note,
+        "timestamp": _iso_ts(timestamp),
+        "ticket_ref": ticket_ref,
+    }
+    return await _post_multipart("/api/lab-member-upload/document", token, file_bytes, filename, data, label="lab-document")
 
 
 # ---------------------------------------------------------------------------
